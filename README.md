@@ -16,9 +16,10 @@ wall clock, so two runs produce byte-for-byte identical output.
   forward/backward feasibility tables give, for every cell, which values
   occur in some placement consistent with the current grid. Iterated to a
   fixed point over rows and columns.
-- **Probing**: when propagation stalls, every unknown cell of the most
-  constrained line is tried both ways; a value that contradicts forces the
-  other one.
+- **Probing**: when propagation stalls, every unknown cell is tried both
+  ways; a value that contradicts is ruled out (the other trial's whole
+  grid is adopted), and every cell both trials agree on is set. Probing
+  runs at every search node.
 - **Depth-first search**: branches on a single cell of the most constrained
   line (filled first, then empty), with propagation and probing at shallow
   depths. The search budget scales with puzzle size and is counted in line
@@ -40,8 +41,8 @@ MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
 
 ## Practice score
 
-On the kit's practice set: **500,000 / 1,000,000** (5 of 10 puzzles solved,
-all 10 answered in format), in ~10 s locally. The house baseline
+On the kit's practice set: **600,000 / 1,000,000** (6 of 10 puzzles solved,
+all 10 answered in format), in ~13 s locally. The house baseline
 (`line-guess` 1.0.0) scores 200,000 on the same set.
 
 ## License

@@ -4,10 +4,11 @@
 // never by wall time, so two runs produce byte-identical output.
 //
 // Method: exact line solving by DP over block placements, iterated to a
-// fixed point, then probing (try an unknown cell both ways; a value that
-// contradicts forces the other), then DFS branching on a single cell of
-// the most constrained line. Unsolved cells are written as '.' (valid
-// format, 0 points for that instance) so the entry always passes format.
+// fixed point; probing (try an unknown cell both ways, adopt a trial that
+// contradicts the other, and set every cell both trials agree on), run at
+// every search node; depth-first search branching on a single cell of the
+// most constrained line. Unsolved cells are written as '.' (valid format,
+// 0 points for that instance) so the entry always passes format.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -140,11 +141,16 @@ class Puzzle {
   // Run the line solver on one line; apply forced cells. Returns:
   //  1 changed, 0 no change, -1 contradiction. `changed` collects [x, y].
   solveLine(isRow, idx, changed) {
-    if (!this.spend(1)) return 0;
     const n = isRow ? this.w : this.h;
     const blocks = isRow ? this.rows[idx] : this.cols[idx];
     const s = new Uint8Array(n);
-    for (let i = 0; i < n; i++) s[i] = isRow ? this.cell(i, idx) : this.cell(idx, i);
+    let unknown = 0;
+    for (let i = 0; i < n; i++) {
+      s[i] = isRow ? this.cell(i, idx) : this.cell(idx, i);
+      if (s[i] === UNKNOWN) unknown++;
+    }
+    if (unknown === 0) return 0;
+    if (!this.spend(1)) return 0;
     const poss = linePossibilities(n, blocks, s);
     if (!poss) return -1;
     let any = 0;
@@ -162,17 +168,21 @@ class Puzzle {
     }
     return any;
   }
-  // Propagate to a fixed point. Returns 1 solved, 0 stalled,
-  // -1 contradiction, 2 out of work (grid left in a sound partial state).
-  propagate() {
+  // Propagate to a fixed point, starting from the dirty lines given
+  // (null = all lines). Returns 1 solved, 0 stalled, -1 contradiction,
+  // 2 out of work (grid left in a sound partial state).
+  propagate(dirtyRows, dirtyCols) {
     const queue = [];
     const inQ = new Uint8Array(this.w + this.h);
-    const push = (isRow, idx) => {
-      const k = isRow ? idx : this.h + idx;
-      if (!inQ[k]) { inQ[k] = 1; queue.push(isRow ? idx : -1 - idx); }
+    const pushR = (i) => { if (!inQ[i]) { inQ[i] = 1; queue.push(i); } };
+    const pushC = (j) => {
+      const k = this.h + j;
+      if (!inQ[k]) { inQ[k] = 1; queue.push(-1 - j); }
     };
-    for (let i = 0; i < this.h; i++) push(true, i);
-    for (let j = 0; j < this.w; j++) push(false, j);
+    if (!dirtyRows) { for (let i = 0; i < this.h; i++) pushR(i); }
+    else for (let i = 0; i < this.h; i++) if (dirtyRows[i]) pushR(i);
+    if (!dirtyCols) { for (let j = 0; j < this.w; j++) pushC(j); }
+    else for (let j = 0; j < this.w; j++) if (dirtyCols[j]) pushC(j);
     while (queue.length) {
       const code = queue.pop();
       const isRow = code >= 0;
@@ -184,24 +194,69 @@ class Puzzle {
       if (this.outOfWork) return 2;
       if (r === 1) {
         for (let c = 0; c < changed.length; c += 2) {
-          const x = changed[c], y = changed[c + 1];
-          if (isRow) push(false, x); else push(true, y);
+          if (isRow) pushC(changed[c]); else pushR(changed[c + 1]);
         }
       }
     }
     return this.isSolved() ? 1 : 0;
   }
-  // Try assigning cell (x,y) = v on a copy and propagate. Returns
-  // 1 solved, 0 stalled-ok, -1 contradiction, 2 out of work.
-  // On 1, `out.grid` holds the solved grid.
+  // Try assigning cell (x,y) = v on a copy and propagate from that cell's
+  // row and column only. Returns 1 solved, 0 stalled-ok, -1 contradiction,
+  // 2 out of work. `out.grid` always holds the trial grid (meaningful
+  // unless the trial contradicted).
   tryAssign(x, y, v, out) {
     const copy = this.clone();
     copy.setCell(x, y, v);
-    const r = copy.propagate();
+    const dr = new Uint8Array(this.h); dr[y] = 1;
+    const dc = new Uint8Array(this.w); dc[x] = 1;
+    const r = copy.propagate(dr, dc);
     this.work = copy.work;
     if (copy.outOfWork) this.outOfWork = true;
-    if (r === 1) out.grid = copy.grid;
+    out.grid = copy.grid;
     return r;
+  }
+  // Probing: line solving, then each unknown cell tried both ways. A value
+  // that contradicts is ruled out (the other trial's whole grid is
+  // adopted); when neither contradicts, every cell both trials agree on is
+  // set. Repeats while a pass moves anything. Returns 1 solved, 0 stuck,
+  // -1 contradiction, 2 out of work.
+  probe() {
+    let r = this.propagate(null, null);
+    if (r !== 0) return r;
+    for (let moved = true; moved;) {
+      moved = false;
+      const outA = {}, outB = {};
+      for (let cell = 0; cell < this.grid.length; cell++) {
+        if (this.outOfWork) return 2;
+        if (this.grid[cell] !== UNKNOWN) continue;
+        const x = cell % this.w, y = (cell / this.w) | 0;
+        const a = this.tryAssign(x, y, FILLED, outA);
+        if (a === 2) return 2;
+        if (a === 1) { this.grid.set(outA.grid); return 1; }
+        const b = this.tryAssign(x, y, EMPTY, outB);
+        if (b === 2) return 2;
+        if (b === 1) { this.grid.set(outB.grid); return 1; }
+        if (a === -1 && b === -1) return -1;
+        let changed = false;
+        if (a === -1) { this.grid.set(outB.grid); changed = true; }
+        else if (b === -1) { this.grid.set(outA.grid); changed = true; }
+        else {
+          const ga = outA.grid, gb = outB.grid;
+          for (let i = 0; i < this.grid.length; i++) {
+            if (this.grid[i] === UNKNOWN && ga[i] !== UNKNOWN && ga[i] === gb[i]) {
+              this.grid[i] = ga[i];
+              changed = true;
+            }
+          }
+          if (changed) {
+            r = this.propagate(null, null);
+            if (r !== 0) return r;
+          }
+        }
+        if (changed) moved = true;
+      }
+    }
+    return this.isSolved() ? 1 : 0;
   }
   // The most constrained line: fewest unknown cells (>0). Rows first on ties.
   bestLine() {
@@ -218,71 +273,16 @@ class Puzzle {
     }
     return best;
   }
-  // Probe every unknown cell of the most constrained line, both values.
-  // A contradicted value forces the other. Returns 1 solved, 0 no progress,
-  // -1 contradiction, 2 out of work. Repeats while it makes progress.
-  probeLine() {
-    let rounds = 0;
-    for (;;) {
-      if (this.outOfWork) return 2;
-      if (this.isSolved()) return 1;
-      if (++rounds > 60) return 0;
-      const line = this.bestLine();
-      if (!line) return this.isSolved() ? 1 : 0;
-      const n = line.isRow ? this.w : this.h;
-      let progress = false;
-      const out = {};
-      for (let i = 0; i < n; i++) {
-        if (this.outOfWork) return 2;
-        const x = line.isRow ? i : line.idx;
-        const y = line.isRow ? line.idx : i;
-        if (this.cell(x, y) !== UNKNOWN) continue;
-        const rf = this.tryAssign(x, y, FILLED, out);
-        if (rf === -1) {
-          this.setCell(x, y, EMPTY);
-          const r = this.propagate();
-          if (r === -1) return -1;
-          if (r === 1) return 1;
-          if (r === 2) return 2;
-          progress = true;
-          continue;
-        }
-        if (rf === 2) return 2;
-        const filledGrid = rf === 1 ? out.grid : null;
-        const re = this.tryAssign(x, y, EMPTY, out);
-        if (re === -1) {
-          this.setCell(x, y, FILLED);
-          const r = this.propagate();
-          if (r === -1) return -1;
-          if (r === 1) return 1;
-          if (r === 2) return 2;
-          progress = true;
-          continue;
-        }
-        if (re === 2) return 2;
-        if (filledGrid) { this.grid.set(filledGrid); return 1; }
-        if (re === 1) { this.grid.set(out.grid); return 1; }
-      }
-      if (!progress) return this.isSolved() ? 1 : 0;
-    }
-  }
-  // DFS with propagation + line probing at shallow depth, branching on a
-  // single cell of the most constrained line. Work budget only, no clock.
-  search(depth) {
+  // DFS: probe at every node, then branch on a single cell of the most
+  // constrained line. Work budget only, never the clock.
+  search() {
     this.nodes++;
-    let r = this.propagate();
+    let r = this.probe();
     if (r === 1) return 1;
     if (r === -1) return -1;
     if (r === 2) return 2;
-    if (depth <= 1) {
-      r = this.probeLine();
-      if (r === 1) return 1;
-      if (r === -1) return -1;
-      if (r === 2) return 2;
-    }
     const line = this.bestLine();
     if (!line) return this.isSolved() ? 1 : 0;
-    // First unknown cell of that line (deterministic order).
     let bx = -1, by = -1;
     const n = line.isRow ? this.w : this.h;
     for (let i = 0; i < n; i++) {
@@ -293,7 +293,7 @@ class Puzzle {
     for (const v of [FILLED, EMPTY]) {
       const child = this.clone();
       child.setCell(bx, by, v);
-      const cr = child.search(depth + 1);
+      const cr = child.search();
       if (cr === 1) { this.grid.set(child.grid); this.work = child.work; this.nodes = child.nodes; return 1; }
       if (cr === 2) { this.work = child.work; this.outOfWork = true; return 2; }
       this.work = Math.max(this.work, child.work);
@@ -303,8 +303,7 @@ class Puzzle {
     return -1;
   }
   solve() {
-    const r = this.search(0);
-    return r === 1;
+    return this.search() === 1;
   }
   text() {
     const lines = [];
@@ -329,12 +328,10 @@ function parsePuzzle(text) {
 }
 
 // Work budget per puzzle, by size: line solves are the cost unit.
-// Small puzzles need little; the 60-70 tier gets the most, but the total
-// across the set must stay far inside the 60 s wall in a slower sandbox.
 function workBudgetFor(cells) {
   if (cells <= 900) return 30000;
-  if (cells <= 2600) return 60000;
-  return 40000;
+  if (cells <= 2600) return 200000;
+  return 60000;
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
